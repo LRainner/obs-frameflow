@@ -8,13 +8,13 @@
 #include <windows.h>
 #include <d3d11.h>
 
+#include <cstdio>
 #include <cstring>
 #include <cwchar>
 
 namespace {
 
-// NvCVImage is 64 bytes in the SDK; we never touch its fields, so the
-// runtime API works against this opaque buffer.
+// NvCVImage is 64 bytes in the SDK ABI; we only pass pointers around.
 struct alignas(8) NvImage {
 	unsigned char bytes[64];
 };
@@ -29,6 +29,7 @@ struct Api {
 	Status(__cdecl *create_effect)(const char *, void **) = nullptr;
 	Status(__cdecl *set_image)(void *, const char *, void *) = nullptr;
 	Status(__cdecl *set_u32)(void *, const char *, unsigned) = nullptr;
+	Status(__cdecl *set_string)(void *, const char *, const char *) = nullptr;
 	Status(__cdecl *set_stream)(void *, const char *, void *) = nullptr;
 	Status(__cdecl *load)(void *) = nullptr;
 	Status(__cdecl *run)(void *, int) = nullptr;
@@ -36,6 +37,7 @@ struct Api {
 	Status(__cdecl *stream_create)(void **) = nullptr;
 	Status(__cdecl *stream_sync)(void *) = nullptr;
 	Status(__cdecl *stream_destroy)(void *) = nullptr;
+	Status(__cdecl *get_version)(unsigned *) = nullptr;
 
 	Status(__cdecl *img_create)(unsigned, unsigned, int, int, unsigned,
 				    unsigned, unsigned, NvImage **) = nullptr;
@@ -48,11 +50,20 @@ struct Api {
 	void(__cdecl *img_destroy)(NvImage *) = nullptr;
 };
 
-enum Entries {
+enum Formats {
+	NVCV_BGR = 5,
 	NVCV_RGBA = 6,
 	NVCV_U8 = 1,
+	NVCV_F32 = 7,
 	NVCV_CHUNKY = 0,
+	NVCV_PLANAR = 1,
 	NVCV_GPU = 1,
+};
+
+enum Variant {
+	VARIANT_NONE = 0,
+	VARIANT_VSR = 1,
+	VARIANT_SUPERRES = 2,
 };
 
 struct State {
@@ -61,10 +72,17 @@ struct State {
 	int retry_wait = 0;
 	Api api;
 
+	Variant variant = VARIANT_NONE;
+	bool local_runtime = false;
+	char core_dir[MAX_PATH] = {0};
+	char model_dir[MAX_PATH] = {0};
+	unsigned version = 0;
+
 	void *effect = nullptr;
 	void *stream = nullptr;
 	NvImage *gpu_in = nullptr;
 	NvImage *gpu_out = nullptr;
+	NvImage *convert_out = nullptr;
 
 	struct gs_texture *in_texture = nullptr;
 	struct gs_texture *out_texture = nullptr;
@@ -95,6 +113,17 @@ wchar_t *utf8_to_wide(const char *text)
 	return wide;
 }
 
+bool file_exists(const char *path)
+{
+	DWORD attr = GetFileAttributesA(path);
+	return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+void join_path(char *out, size_t size, const char *dir, const char *name)
+{
+	snprintf(out, size, "%s\\%s", dir, name);
+}
+
 void release_modules()
 {
 	if (g_state.api.vfx) {
@@ -111,110 +140,66 @@ void release_modules()
 	}
 }
 
-HMODULE load_module(const wchar_t *path, const char *label)
+bool try_core_dir(const char *dir, bool local)
 {
-	HMODULE module =
-		LoadLibraryExW(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-	if (!module)
-		blog(LOG_WARNING, "[frameflow] load %s failed (%lu): %ls", label,
-		     GetLastError(), path);
-	return module;
+	char dll[MAX_PATH];
+	join_path(dll, sizeof(dll), dir, "NVVideoEffects.dll");
+	if (!file_exists(dll))
+		return false;
+
+	strncpy_s(g_state.core_dir, sizeof(g_state.core_dir), dir,
+		  _TRUNCATE);
+	g_state.local_runtime = local;
+	return true;
 }
 
-bool load_api()
+bool discover_runtime()
 {
-	if (g_state.loaded)
-		return true;
-	if (g_state.failed)
-		return false;
+	char *dir = nullptr;
 
-	char *hint = obs_module_file("maxine/bin/NVVideoEffects.dll");
-	if (!hint) {
-		blog(LOG_INFO,
-		     "[frameflow] maxine runtime not found, using Lanczos");
-		g_state.failed = true;
-		return false;
+	bool local = false;
+	dir = obs_module_file("maxine/bin/NVVideoEffects.dll");
+	if (dir) {
+		char root[MAX_PATH];
+		strncpy_s(root, sizeof(root), dir, _TRUNCATE);
+		for (char *c = root; *c; ++c) {
+			if (*c == '/')
+				*c = '\\';
+		}
+		char *slash = strrchr(root, '\\');
+		if (slash)
+			*slash = 0;
+		local = try_core_dir(root, true);
+		bfree(dir);
+		if (local)
+			return true;
 	}
 
-	blog(LOG_INFO, "[frameflow] maxine path: %s", hint);
-	wchar_t *vfx_path = utf8_to_wide(hint);
-	bfree(hint);
-	if (!vfx_path) {
-		g_state.failed = true;
-		return false;
+	char env[MAX_PATH];
+	if (GetEnvironmentVariableA("NV_VIDEO_EFFECTS_PATH", env, MAX_PATH)) {
+		for (char *c = env; *c; ++c) {
+			if (*c == '/')
+				*c = '\\';
+		}
+		if (try_core_dir(env, false))
+			return true;
+		char bin[MAX_PATH];
+		join_path(bin, sizeof(bin), env, "bin");
+		if (try_core_dir(bin, false))
+			return true;
 	}
 
-	// obs_module_file() uses forward slashes on Windows.
-	for (wchar_t *c = vfx_path; *c; ++c) {
-		if (*c == L'/')
-			*c = L'\\';
+	char program_files[MAX_PATH];
+	if (GetEnvironmentVariableA("ProgramFiles", program_files, MAX_PATH)) {
+		char path[MAX_PATH];
+		snprintf(path, sizeof(path),
+			 "%s\\NVIDIA Corporation\\NVIDIA Video Effects",
+			 program_files);
+		if (try_core_dir(path, false))
+			return true;
 	}
 
-	wchar_t img_path[MAX_PATH];
-	wcscpy_s(img_path, vfx_path);
-	wchar_t *slash = wcsrchr(img_path, L'\\');
-	if (slash)
-		wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - img_path),
-			 L"NVCVImage.dll");
-
-	wchar_t ngx_path[MAX_PATH];
-	wcscpy_s(ngx_path, vfx_path);
-	slash = wcsrchr(ngx_path, L'\\');
-	if (slash)
-		wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - ngx_path),
-			 L"nvngxruntime.dll");
-
-	Api &api = g_state.api;
-	api.ngx = load_module(ngx_path, "nvngxruntime");
-	api.img = load_module(img_path, "NVCVImage");
-	api.vfx = load_module(vfx_path, "NVVideoEffects");
-	bfree(vfx_path);
-
-	auto resolve = [](HMODULE mod, const char *name) -> FARPROC {
-		return mod ? GetProcAddress(mod, name) : nullptr;
-	};
-
-	if (!api.vfx || !api.img) {
-		blog(LOG_WARNING,
-		     "[frameflow] maxine runtime could not be loaded (%lu)",
-		     GetLastError());
-		g_state.failed = true;
-		release_modules();
-		return false;
-	}
-
-#define RESOLVE(field, module, symbol)                                         \
-	api.field = reinterpret_cast<decltype(api.field)>(                      \
-		resolve(module, symbol));                                       \
-	if (!api.field) {                                                      \
-		blog(LOG_WARNING, "[frameflow] missing %s", symbol);           \
-		g_state.failed = true;                                         \
-		release_modules();                                             \
-		return false;                                                  \
-	}
-
-	RESOLVE(create_effect, api.vfx, "NvVFX_CreateEffect");
-	RESOLVE(set_image, api.vfx, "NvVFX_SetImage");
-	RESOLVE(set_u32, api.vfx, "NvVFX_SetU32");
-	RESOLVE(set_stream, api.vfx, "NvVFX_SetCudaStream");
-	RESOLVE(load, api.vfx, "NvVFX_Load");
-	RESOLVE(run, api.vfx, "NvVFX_Run");
-	RESOLVE(destroy_effect, api.vfx, "NvVFX_DestroyEffect");
-	RESOLVE(stream_create, api.vfx, "NvVFX_CudaStreamCreate");
-	RESOLVE(stream_sync, api.vfx, "NvVFX_CudaStreamSynchronize");
-	RESOLVE(stream_destroy, api.vfx, "NvVFX_CudaStreamDestroy");
-	RESOLVE(img_create, api.img, "NvCVImage_Create");
-	RESOLVE(img_transfer, api.img, "NvCVImage_Transfer");
-	RESOLVE(img_from_d3d11, api.img, "NvCVImage_InitFromD3D11Texture");
-	RESOLVE(img_map, api.img, "NvCVImage_MapResource");
-	RESOLVE(img_unmap, api.img, "NvCVImage_UnmapResource");
-	RESOLVE(img_dealloc, api.img, "NvCVImage_Dealloc");
-	RESOLVE(img_destroy, api.img, "NvCVImage_Destroy");
-#undef RESOLVE
-
-	g_state.loaded = true;
-	blog(LOG_INFO, "[frameflow] maxine runtime loaded");
-	return true;
+	return false;
 }
 
 void release_texture_wraps()
@@ -238,9 +223,8 @@ void release_pipeline()
 		api.destroy_effect(g_state.effect);
 		g_state.effect = nullptr;
 	}
-	if (g_state.stream && api.stream_destroy) {
+	if (g_state.stream && api.stream_destroy)
 		api.stream_destroy(g_state.stream);
-	}
 	g_state.stream = nullptr;
 	if (g_state.gpu_in) {
 		api.img_destroy(g_state.gpu_in);
@@ -249,6 +233,10 @@ void release_pipeline()
 	if (g_state.gpu_out) {
 		api.img_destroy(g_state.gpu_out);
 		g_state.gpu_out = nullptr;
+	}
+	if (g_state.convert_out) {
+		api.img_destroy(g_state.convert_out);
+		g_state.convert_out = nullptr;
 	}
 	if (g_state.in_texture) {
 		gs_texture_destroy(g_state.in_texture);
@@ -264,17 +252,127 @@ void release_pipeline()
 	}
 	g_state.in_d3d = nullptr;
 	g_state.out_d3d = nullptr;
+	g_state.variant = VARIANT_NONE;
 	g_state.in_width = 0;
 	g_state.in_height = 0;
 	g_state.out_width = 0;
 	g_state.out_height = 0;
 }
 
-bool ensure_pipeline(struct gs_texture *src, uint32_t in_width,
-		     uint32_t in_height, uint32_t out_width,
-		     uint32_t out_height)
+bool load_api()
 {
-	(void)src;
+	if (g_state.loaded)
+		return true;
+	if (g_state.failed)
+		return false;
+
+	if (!discover_runtime()) {
+		blog(LOG_INFO,
+		     "[frameflow] no NVIDIA runtime found, using Lanczos");
+		g_state.failed = true;
+		return false;
+	}
+
+	char vfx_path[MAX_PATH];
+	char img_path[MAX_PATH];
+	join_path(vfx_path, sizeof(vfx_path), g_state.core_dir,
+		  "NVVideoEffects.dll");
+	join_path(img_path, sizeof(img_path), g_state.core_dir,
+		  "NVCVImage.dll");
+
+	wchar_t *vfx_wide = utf8_to_wide(vfx_path);
+	wchar_t *img_wide = utf8_to_wide(img_path);
+	if (!vfx_wide || !img_wide) {
+		bfree(vfx_wide);
+		bfree(img_wide);
+		g_state.failed = true;
+		return false;
+	}
+
+	Api &api = g_state.api;
+	char ngx_path[MAX_PATH];
+	join_path(ngx_path, sizeof(ngx_path), g_state.core_dir,
+		  "nvngxruntime.dll");
+	if (file_exists(ngx_path)) {
+		wchar_t *ngx_wide = utf8_to_wide(ngx_path);
+		if (ngx_wide) {
+			api.ngx = LoadLibraryExW(
+				ngx_wide, nullptr,
+				LOAD_WITH_ALTERED_SEARCH_PATH);
+			bfree(ngx_wide);
+		}
+	}
+	api.img = LoadLibraryExW(img_wide, nullptr,
+				 LOAD_WITH_ALTERED_SEARCH_PATH);
+	api.vfx = LoadLibraryExW(vfx_wide, nullptr,
+				 LOAD_WITH_ALTERED_SEARCH_PATH);
+	bfree(vfx_wide);
+	bfree(img_wide);
+
+	auto resolve = [](HMODULE mod, const char *name) -> FARPROC {
+		return mod ? GetProcAddress(mod, name) : nullptr;
+	};
+
+	if (!api.vfx || !api.img) {
+		blog(LOG_WARNING,
+		     "[frameflow] runtime at %s could not be loaded (%lu)",
+		     g_state.core_dir, GetLastError());
+		release_modules();
+		g_state.failed = true;
+		return false;
+	}
+
+#define RESOLVE_REQUIRED(field, module, symbol)                                \
+	api.field = reinterpret_cast<decltype(api.field)>(                      \
+		resolve(module, symbol));                                       \
+	if (!api.field) {                                                      \
+		blog(LOG_WARNING, "[frameflow] missing %s", symbol);           \
+		release_modules();                                             \
+		g_state.failed = true;                                         \
+		return false;                                                  \
+	}
+
+	RESOLVE_REQUIRED(create_effect, api.vfx, "NvVFX_CreateEffect");
+	RESOLVE_REQUIRED(set_image, api.vfx, "NvVFX_SetImage");
+	RESOLVE_REQUIRED(set_u32, api.vfx, "NvVFX_SetU32");
+	RESOLVE_REQUIRED(set_stream, api.vfx, "NvVFX_SetCudaStream");
+	RESOLVE_REQUIRED(load, api.vfx, "NvVFX_Load");
+	RESOLVE_REQUIRED(run, api.vfx, "NvVFX_Run");
+	RESOLVE_REQUIRED(destroy_effect, api.vfx, "NvVFX_DestroyEffect");
+	RESOLVE_REQUIRED(stream_create, api.vfx, "NvVFX_CudaStreamCreate");
+	RESOLVE_REQUIRED(stream_sync, api.vfx, "NvVFX_CudaStreamSynchronize");
+	RESOLVE_REQUIRED(img_create, api.img, "NvCVImage_Create");
+	RESOLVE_REQUIRED(img_transfer, api.img, "NvCVImage_Transfer");
+	RESOLVE_REQUIRED(img_from_d3d11, api.img,
+			 "NvCVImage_InitFromD3D11Texture");
+	RESOLVE_REQUIRED(img_map, api.img, "NvCVImage_MapResource");
+	RESOLVE_REQUIRED(img_unmap, api.img, "NvCVImage_UnmapResource");
+	RESOLVE_REQUIRED(img_dealloc, api.img, "NvCVImage_Dealloc");
+	RESOLVE_REQUIRED(img_destroy, api.img, "NvCVImage_Destroy");
+#undef RESOLVE_REQUIRED
+
+	api.set_string = reinterpret_cast<decltype(api.set_string)>(
+		resolve(api.vfx, "NvVFX_SetString"));
+	api.stream_destroy = reinterpret_cast<decltype(api.stream_destroy)>(
+		resolve(api.vfx, "NvVFX_CudaStreamDestroy"));
+	api.get_version = reinterpret_cast<decltype(api.get_version)>(
+		resolve(api.vfx, "NvVFX_GetVersion"));
+
+	if (api.get_version) {
+		unsigned version = 0;
+		if (api.get_version(&version) == 0)
+			g_state.version = version;
+	}
+
+	g_state.loaded = true;
+	blog(LOG_INFO, "[frameflow] runtime %s (version 0x%08X)",
+	     g_state.core_dir, g_state.version);
+	return true;
+}
+
+bool ensure_pipeline(uint32_t in_width, uint32_t in_height,
+		     uint32_t out_width, uint32_t out_height)
+{
 	Api &api = g_state.api;
 
 	if (g_state.effect && g_state.in_width == in_width &&
@@ -287,109 +385,123 @@ bool ensure_pipeline(struct gs_texture *src, uint32_t in_width,
 	// OBS textures are typeless; the SDK needs typed formats.
 	g_state.in_texture = gs_texture_create(in_width, in_height,
 					       GS_RGBA_UNORM, 1, nullptr, 0);
-	if (!g_state.in_texture) {
-		blog(LOG_WARNING,
-		     "[frameflow] maxine: input texture create failed");
-		return false;
-	}
-
 	g_state.out_texture = gs_texture_create(out_width, out_height,
 						GS_RGBA_UNORM, 1, nullptr,
 						GS_RENDER_TARGET);
-	if (!g_state.out_texture) {
-		blog(LOG_WARNING,
-		     "[frameflow] maxine: output texture create failed");
-		return false;
-	}
-
 	g_state.draw_texture = gs_texture_create(out_width, out_height,
 						 GS_RGBA, 1, nullptr,
 						 GS_RENDER_TARGET);
-	if (!g_state.draw_texture) {
-		blog(LOG_WARNING,
-		     "[frameflow] maxine: draw texture create failed");
+	if (!g_state.in_texture || !g_state.out_texture ||
+	    !g_state.draw_texture) {
+		blog(LOG_WARNING, "[frameflow] maxine texture create failed");
 		return false;
 	}
 
 	ID3D11Texture2D *src_d3d = static_cast<ID3D11Texture2D *>(
 		gs_texture_get_obj(g_state.in_texture));
-	if (!src_d3d) {
-		blog(LOG_WARNING,
-		     "[frameflow] maxine: input texture unavailable");
-		return false;
-	}
-
 	ID3D11Texture2D *out_d3d = static_cast<ID3D11Texture2D *>(
 		gs_texture_get_obj(g_state.out_texture));
-	if (!out_d3d) {
-		blog(LOG_WARNING,
-		     "[frameflow] maxine: output texture unavailable");
+	if (!src_d3d || !out_d3d) {
+		blog(LOG_WARNING, "[frameflow] maxine texture unavailable");
 		return false;
 	}
 
-	Status st = api.img_create(in_width, in_height, NVCV_RGBA, NVCV_U8,
-				   NVCV_CHUNKY, NVCV_GPU, 1,
-				   &g_state.gpu_in);
+	void *effect = nullptr;
+	Status st = api.create_effect("VideoSuperRes", &effect);
+	Variant variant = VARIANT_VSR;
 	if (st != 0) {
-		blog(LOG_WARNING, "[frameflow] maxine: input image failed %d", st);
+		st = api.create_effect("SuperRes", &effect);
+		variant = VARIANT_SUPERRES;
+	}
+	if (st != 0 || !effect) {
+		blog(LOG_WARNING, "[frameflow] no supported effect (%d)", st);
 		return false;
 	}
-	st = api.img_create(out_width, out_height, NVCV_RGBA, NVCV_U8,
-			    NVCV_CHUNKY, NVCV_GPU, 1, &g_state.gpu_out);
+	g_state.effect = effect;
+	g_state.variant = variant;
+	blog(LOG_INFO, "[frameflow] using %s (%ux%u -> %ux%u)",
+	     variant == VARIANT_VSR ? "VideoSuperRes" : "SuperRes", in_width,
+	     in_height, out_width, out_height);
+
+	if (variant == VARIANT_SUPERRES) {
+		char models[MAX_PATH];
+		join_path(models, sizeof(models), g_state.core_dir, "models");
+		if (api.set_string)
+			api.set_string(g_state.effect, "ModelDir", models);
+	}
+
+	st = api.stream_create(&g_state.stream);
 	if (st != 0) {
-		blog(LOG_WARNING, "[frameflow] maxine: output image failed %d",
-		     st);
+		blog(LOG_WARNING, "[frameflow] cuda stream failed %d", st);
 		return false;
+	}
+	st = api.set_stream(g_state.effect, "CudaStream", g_state.stream);
+	if (st != 0) {
+		blog(LOG_WARNING, "[frameflow] set stream failed %d", st);
+		return false;
+	}
+
+	const int format = variant == VARIANT_VSR ? NVCV_RGBA : NVCV_BGR;
+	const int type = variant == VARIANT_VSR ? NVCV_U8 : NVCV_F32;
+	const unsigned layout =
+		variant == VARIANT_VSR ? NVCV_CHUNKY : NVCV_PLANAR;
+
+	st = api.img_create(in_width, in_height, format, type, layout,
+			    NVCV_GPU, 1, &g_state.gpu_in);
+	if (st != 0) {
+		blog(LOG_WARNING, "[frameflow] input image failed %d", st);
+		return false;
+	}
+	st = api.img_create(out_width, out_height, format, type, layout,
+			    NVCV_GPU, 1, &g_state.gpu_out);
+	if (st != 0) {
+		blog(LOG_WARNING, "[frameflow] output image failed %d", st);
+		return false;
+	}
+	if (variant == VARIANT_SUPERRES) {
+		st = api.img_create(out_width, out_height, NVCV_RGBA, NVCV_U8,
+				    NVCV_CHUNKY, NVCV_GPU, 1,
+				    &g_state.convert_out);
+		if (st != 0) {
+			 blog(LOG_WARNING,
+		      "[frameflow] convert image failed %d", st);
+		 return false;
+		}
 	}
 
 	st = api.img_from_d3d11(&g_state.wrap_in, src_d3d);
 	if (st != 0) {
-		blog(LOG_WARNING, "[frameflow] maxine: input wrap failed %d", st);
+		blog(LOG_WARNING, "[frameflow] input wrap failed %d", st);
 		return false;
 	}
 	g_state.wrap_in_valid = true;
 
 	st = api.img_from_d3d11(&g_state.wrap_out, out_d3d);
 	if (st != 0) {
-		blog(LOG_WARNING, "[frameflow] maxine: output wrap failed %d", st);
+		blog(LOG_WARNING, "[frameflow] output wrap failed %d", st);
 		return false;
 	}
 	g_state.wrap_out_valid = true;
 
-	st = api.create_effect("VideoSuperRes", &g_state.effect);
-	if (st != 0) {
-		blog(LOG_WARNING, "[frameflow] maxine: create effect failed %d",
-		     st);
-		return false;
-	}
-	st = api.stream_create(&g_state.stream);
-	if (st != 0) {
-		blog(LOG_WARNING, "[frameflow] maxine: stream failed %d", st);
-		return false;
-	}
-	st = api.set_stream(g_state.effect, "CudaStream", g_state.stream);
-	if (st != 0) {
-		blog(LOG_WARNING, "[frameflow] maxine: set stream failed %d", st);
-		return false;
-	}
 	st = api.set_u32(g_state.effect, "QualityLevel", 1);
-	if (st != 0) {
-		blog(LOG_WARNING, "[frameflow] maxine: set quality failed %d", st);
+	if (variant == VARIANT_VSR && st != 0) {
+		blog(LOG_WARNING, "[frameflow] set quality failed %d", st);
 		return false;
 	}
+
 	st = api.set_image(g_state.effect, "SrcImage0", g_state.gpu_in);
 	if (st != 0) {
-		blog(LOG_WARNING, "[frameflow] maxine: set input failed %d", st);
+		blog(LOG_WARNING, "[frameflow] set input failed %d", st);
 		return false;
 	}
 	st = api.set_image(g_state.effect, "DstImage0", g_state.gpu_out);
 	if (st != 0) {
-		blog(LOG_WARNING, "[frameflow] maxine: set output failed %d", st);
+		blog(LOG_WARNING, "[frameflow] set output failed %d", st);
 		return false;
 	}
 	st = api.load(g_state.effect);
 	if (st != 0) {
-		blog(LOG_WARNING, "[frameflow] maxine: load failed %d", st);
+		blog(LOG_WARNING, "[frameflow] load failed %d", st);
 		return false;
 	}
 
@@ -401,6 +513,7 @@ bool ensure_pipeline(struct gs_texture *src, uint32_t in_width,
 	g_state.out_height = out_height;
 	return true;
 }
+
 } // namespace
 
 namespace maxine {
@@ -423,7 +536,7 @@ struct gs_texture *upscale(struct gs_texture *src, uint32_t in_width,
 	}
 
 	Api &api = g_state.api;
-	if (!ensure_pipeline(src, in_width, in_height, out_width, out_height)) {
+	if (!ensure_pipeline(in_width, in_height, out_width, out_height)) {
 		blog(LOG_WARNING, "[frameflow] maxine pipeline init failed");
 		release_pipeline();
 		g_state.retry_wait = 600;
@@ -433,37 +546,60 @@ struct gs_texture *upscale(struct gs_texture *src, uint32_t in_width,
 	gs_copy_texture_region(g_state.in_texture, 0, 0, src, 0, 0, in_width,
 			       in_height);
 
+	const float up_scale = g_state.variant == VARIANT_VSR ? 1.0f
+							      : 1.0f / 255.0f;
+	const float down_scale = g_state.variant == VARIANT_VSR ? 1.0f
+								: 255.0f;
+
 	Status st = api.img_map(&g_state.wrap_in, g_state.stream);
 	if (st != 0) {
-		blog(LOG_WARNING, "[frameflow] maxine input map failed: %d", st);
+		blog(LOG_WARNING, "[frameflow] input map failed %d", st);
+		g_state.retry_wait = 600;
 		return nullptr;
 	}
-
-	st = api.img_transfer(&g_state.wrap_in, g_state.gpu_in, 1.f,
+	st = api.img_transfer(&g_state.wrap_in, g_state.gpu_in, up_scale,
 			      g_state.stream, nullptr);
 	if (st == 0)
 		st = api.img_unmap(&g_state.wrap_in, g_state.stream);
 	else
 		api.img_unmap(&g_state.wrap_in, g_state.stream);
 	if (st != 0) {
-		blog(LOG_WARNING, "[frameflow] maxine input transfer failed: %d",
-		     st);
+		blog(LOG_WARNING, "[frameflow] input transfer failed %d", st);
+		g_state.retry_wait = 600;
 		return nullptr;
 	}
 
 	st = api.run(g_state.effect, 0);
 	if (st != 0) {
-		blog(LOG_WARNING, "[frameflow] maxine run failed: %d", st);
+		blog(LOG_WARNING, "[frameflow] run failed %d", st);
+		g_state.retry_wait = 600;
 		return nullptr;
+	}
+
+	if (g_state.variant == VARIANT_SUPERRES) {
+		st = api.img_transfer(g_state.gpu_out, g_state.convert_out,
+				      255.0f, g_state.stream, nullptr);
+		if (st != 0) {
+			blog(LOG_WARNING,
+			     "[frameflow] convert transfer failed %d", st);
+			g_state.retry_wait = 600;
+			return nullptr;
+		}
 	}
 
 	st = api.img_map(&g_state.wrap_out, g_state.stream);
 	if (st != 0) {
-		blog(LOG_WARNING, "[frameflow] maxine output map failed: %d", st);
+		blog(LOG_WARNING, "[frameflow] output map failed %d", st);
+		g_state.retry_wait = 600;
 		return nullptr;
 	}
-
-	st = api.img_transfer(g_state.gpu_out, &g_state.wrap_out, 1.f,
+	const float out_scale = g_state.variant == VARIANT_SUPERRES
+					? 1.0f
+					: down_scale;
+	NvImage *out_image = g_state.variant == VARIANT_SUPERRES
+				     ? g_state.convert_out
+				     : g_state.gpu_out;
+	st = api.img_transfer(out_image, &g_state.wrap_out, out_scale,
 			      g_state.stream, nullptr);
 	if (st == 0)
 		st = api.stream_sync(g_state.stream);
@@ -472,13 +608,11 @@ struct gs_texture *upscale(struct gs_texture *src, uint32_t in_width,
 	else
 		api.img_unmap(&g_state.wrap_out, g_state.stream);
 	if (st != 0) {
-		blog(LOG_WARNING, "[frameflow] maxine output transfer failed: %d",
-		     st);
+		blog(LOG_WARNING, "[frameflow] output transfer failed %d", st);
+		g_state.retry_wait = 600;
 		return nullptr;
 	}
 
-	// OBS samples typeless textures with an sRGB view; copy the result
-	// into one so the colour conversion matches the Lanczos path.
 	gs_copy_texture_region(g_state.draw_texture, 0, 0, g_state.out_texture,
 			       0, 0, out_width, out_height);
 

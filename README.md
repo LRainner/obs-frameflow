@@ -48,14 +48,29 @@
 > 用「显示器采集」测试时，不要把它投影或全屏显示到被采集的那块屏幕上，
 > 否则会形成采集回环（画面嵌套、光标残影）。
 
-### 启用 Maxine VSR（可选）
+### 启用 NVIDIA 加速（可选）
 
-1. 下载 `frameflow-maxine-*.zip` 组件包
-2. 解压到 `C:\ProgramData\obs-studio\plugins\frameflow\data\maxine\`
-3. **重启 OBS**（运行库只在首次使用时探测，重启前不会重新查找）
-4. 属性里把「缩放方式」设为 `自动` 或 `Maxine VSR`
+插件按以下顺序自动探测运行时：
 
-组件包缺失时自动使用内置 Lanczos，不影响使用。
+1. `data\maxine\`（便携或手动放置）
+2. `NV_VIDEO_EFFECTS_PATH`
+3. `C:\Program Files\NVIDIA Corporation\NVIDIA Video Effects`
+
+**方式 A：NVIDIA 官方组件（简单，推荐）**
+
+1. 从 [NVIDIA Broadcast Download Center](https://www.nvidia.com/en-us/geforce/broadcasting/broadcast-sdk/resources) 下载对应显卡的 **Video Effects 0.7.6** 安装包
+2. 安装后**重启 OBS**
+3. 插件自动使用 `SuperRes`（1080p→1440p 约 12 ms）
+
+**方式 B：Maxine 1.3（画质最好，需要 NGC 账号）**
+
+1. 从 NGC 下载 `vfx_sdk_core` 和 `nvvfxvideosuperres`
+2. 解压到 `data\maxine\`，保证存在 `data\maxine\bin\NVVideoEffects.dll`
+3. **重启 OBS**
+4. 插件自动使用 `VideoSuperRes`（VSR）
+
+插件不随包分发任何 NVIDIA 文件，需要你自行从 NVIDIA 官方获取并遵守其许可。
+没有检测到运行时时自动使用内置 Lanczos，不影响使用。日志里会打印检测到的路径和版本。
 
 ## 环境要求
 
