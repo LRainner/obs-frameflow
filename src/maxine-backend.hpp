@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include <cstdint>
 
@@ -8,6 +8,9 @@ namespace maxine {
 
 // Loads the runtime on first call. Returns false when it is not installed.
 bool available();
+
+// 0 = auto, 1 = VideoSuperRes, 2 = SuperRes.
+void set_mode(int mode);
 
 // Upscales src into an internal RGBA8 texture and returns it, or null on
 // failure. The returned texture is owned by this module.

@@ -225,9 +225,13 @@ static void apply_settings(FrameFlowSource *s, obs_data_t *settings)
 	s->show_original = obs_data_get_bool(settings, "show_original");
 
 	const char *upscale = obs_data_get_string(settings, "upscale");
-	s->upscale_mode = strcmp(upscale, "maxine") == 0 ? 2
+	s->upscale_mode = strcmp(upscale, "vsr") == 0 ? 2
+			  : strcmp(upscale, "superres") == 0 ? 3
 			  : strcmp(upscale, "lanczos") == 0 ? 1
 							      : 0;
+	maxine::set_mode(s->upscale_mode == 2 ? 1
+			 : s->upscale_mode == 3 ? 2
+						 : 0);
 }
 
 const char *ff_get_name(void *)
@@ -342,8 +346,11 @@ obs_properties_t *ff_get_properties(void *data)
 	obs_property_list_add_string(upscale,
 				     obs_module_text("UpscaleLanczos"),
 				     "lanczos");
-	obs_property_list_add_string(upscale, obs_module_text("UpscaleMaxine"),
-				     "maxine");
+	obs_property_list_add_string(upscale, obs_module_text("UpscaleVSR"),
+				     "vsr");
+	obs_property_list_add_string(upscale,
+				     obs_module_text("UpscaleSuperRes"),
+				     "superres");
 	obs_property_set_long_description(
 		upscale, obs_module_text("UpscaleMode.Description"));
 	obs_property_t *original = obs_properties_add_bool(

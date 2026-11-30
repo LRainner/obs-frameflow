@@ -69,6 +69,8 @@ enum Variant {
 struct State {
 	bool loaded = false;
 	bool failed = false;
+	int preferred_mode = 0;
+	int loaded_mode = -1;
 	int retry_wait = 0;
 	Api api;
 
@@ -140,28 +142,25 @@ void release_modules()
 	}
 }
 
-bool try_core_dir(const char *dir, bool local)
+bool try_core_dir(const char *dir)
 {
 	char dll[MAX_PATH];
 	join_path(dll, sizeof(dll), dir, "NVVideoEffects.dll");
 	if (!file_exists(dll))
 		return false;
-
-	strncpy_s(g_state.core_dir, sizeof(g_state.core_dir), dir,
-		  _TRUNCATE);
-	g_state.local_runtime = local;
+	strncpy_s(g_state.core_dir, sizeof(g_state.core_dir), dir, _TRUNCATE);
 	return true;
 }
 
-bool discover_runtime()
+int collect_candidates(char dirs[][MAX_PATH], int max_count)
 {
-	char *dir = nullptr;
+	char list[8][MAX_PATH];
+	int count = 0;
 
-	bool local = false;
-	dir = obs_module_file("maxine/bin/NVVideoEffects.dll");
-	if (dir) {
+	char *local = obs_module_file("maxine/bin/NVVideoEffects.dll");
+	if (local) {
 		char root[MAX_PATH];
-		strncpy_s(root, sizeof(root), dir, _TRUNCATE);
+		strncpy_s(root, sizeof(root), local, _TRUNCATE);
 		for (char *c = root; *c; ++c) {
 			if (*c == '/')
 				*c = '\\';
@@ -169,10 +168,8 @@ bool discover_runtime()
 		char *slash = strrchr(root, '\\');
 		if (slash)
 			*slash = 0;
-		local = try_core_dir(root, true);
-		bfree(dir);
-		if (local)
-			return true;
+		strncpy_s(list[count++], MAX_PATH, root, _TRUNCATE);
+		bfree(local);
 	}
 
 	char env[MAX_PATH];
@@ -181,12 +178,10 @@ bool discover_runtime()
 			if (*c == '/')
 				*c = '\\';
 		}
-		if (try_core_dir(env, false))
-			return true;
+		strncpy_s(list[count++], MAX_PATH, env, _TRUNCATE);
 		char bin[MAX_PATH];
 		join_path(bin, sizeof(bin), env, "bin");
-		if (try_core_dir(bin, false))
-			return true;
+		strncpy_s(list[count++], MAX_PATH, bin, _TRUNCATE);
 	}
 
 	char program_files[MAX_PATH];
@@ -195,84 +190,18 @@ bool discover_runtime()
 		snprintf(path, sizeof(path),
 			 "%s\\NVIDIA Corporation\\NVIDIA Video Effects",
 			 program_files);
-		if (try_core_dir(path, false))
-			return true;
+		strncpy_s(list[count++], MAX_PATH, path, _TRUNCATE);
 	}
 
-	return false;
+	const bool reverse = g_state.preferred_mode == 2;
+	for (int i = 0; i < count && i < max_count; ++i) {
+		const char *src = reverse ? list[count - 1 - i] : list[i];
+		strncpy_s(dirs[i], MAX_PATH, src, _TRUNCATE);
+	}
+	return count < max_count ? count : max_count;
 }
-
-void release_texture_wraps()
+bool resolve_api()
 {
-	Api &api = g_state.api;
-	if (g_state.wrap_in_valid) {
-		api.img_dealloc(&g_state.wrap_in);
-		g_state.wrap_in_valid = false;
-	}
-	if (g_state.wrap_out_valid) {
-		api.img_dealloc(&g_state.wrap_out);
-		g_state.wrap_out_valid = false;
-	}
-}
-
-void release_pipeline()
-{
-	Api &api = g_state.api;
-	release_texture_wraps();
-	if (g_state.effect) {
-		api.destroy_effect(g_state.effect);
-		g_state.effect = nullptr;
-	}
-	if (g_state.stream && api.stream_destroy)
-		api.stream_destroy(g_state.stream);
-	g_state.stream = nullptr;
-	if (g_state.gpu_in) {
-		api.img_destroy(g_state.gpu_in);
-		g_state.gpu_in = nullptr;
-	}
-	if (g_state.gpu_out) {
-		api.img_destroy(g_state.gpu_out);
-		g_state.gpu_out = nullptr;
-	}
-	if (g_state.convert_out) {
-		api.img_destroy(g_state.convert_out);
-		g_state.convert_out = nullptr;
-	}
-	if (g_state.in_texture) {
-		gs_texture_destroy(g_state.in_texture);
-		g_state.in_texture = nullptr;
-	}
-	if (g_state.out_texture) {
-		gs_texture_destroy(g_state.out_texture);
-		g_state.out_texture = nullptr;
-	}
-	if (g_state.draw_texture) {
-		gs_texture_destroy(g_state.draw_texture);
-		g_state.draw_texture = nullptr;
-	}
-	g_state.in_d3d = nullptr;
-	g_state.out_d3d = nullptr;
-	g_state.variant = VARIANT_NONE;
-	g_state.in_width = 0;
-	g_state.in_height = 0;
-	g_state.out_width = 0;
-	g_state.out_height = 0;
-}
-
-bool load_api()
-{
-	if (g_state.loaded)
-		return true;
-	if (g_state.failed)
-		return false;
-
-	if (!discover_runtime()) {
-		blog(LOG_INFO,
-		     "[frameflow] no NVIDIA runtime found, using Lanczos");
-		g_state.failed = true;
-		return false;
-	}
-
 	char vfx_path[MAX_PATH];
 	char img_path[MAX_PATH];
 	join_path(vfx_path, sizeof(vfx_path), g_state.core_dir,
@@ -285,7 +214,6 @@ bool load_api()
 	if (!vfx_wide || !img_wide) {
 		bfree(vfx_wide);
 		bfree(img_wide);
-		g_state.failed = true;
 		return false;
 	}
 
@@ -314,11 +242,7 @@ bool load_api()
 	};
 
 	if (!api.vfx || !api.img) {
-		blog(LOG_WARNING,
-		     "[frameflow] runtime at %s could not be loaded (%lu)",
-		     g_state.core_dir, GetLastError());
 		release_modules();
-		g_state.failed = true;
 		return false;
 	}
 
@@ -326,9 +250,7 @@ bool load_api()
 	api.field = reinterpret_cast<decltype(api.field)>(                      \
 		resolve(module, symbol));                                       \
 	if (!api.field) {                                                      \
-		blog(LOG_WARNING, "[frameflow] missing %s", symbol);           \
 		release_modules();                                             \
-		g_state.failed = true;                                         \
 		return false;                                                  \
 	}
 
@@ -363,11 +285,130 @@ bool load_api()
 		if (api.get_version(&version) == 0)
 			g_state.version = version;
 	}
-
-	g_state.loaded = true;
-	blog(LOG_INFO, "[frameflow] runtime %s (version 0x%08X)",
-	     g_state.core_dir, g_state.version);
 	return true;
+}
+
+bool try_candidate(const char *dir, int mode)
+{
+	if (!try_core_dir(dir))
+		return false;
+	if (!resolve_api()) {
+		g_state.failed = false;
+		return false;
+	}
+
+	Api &api = g_state.api;
+	Variant wanted = VARIANT_NONE;
+	void *effect = nullptr;
+
+	if (mode != 2) {
+		Status st = api.create_effect("VideoSuperRes", &effect);
+		if (st == 0 && effect) {
+			wanted = VARIANT_VSR;
+		} else if (effect) {
+			api.destroy_effect(effect);
+			effect = nullptr;
+		}
+	}
+	if (!effect && mode != 1) {
+		Status st = api.create_effect("SuperRes", &effect);
+		if (st == 0 && effect)
+			wanted = VARIANT_SUPERRES;
+	}
+	if (!effect) {
+		release_modules();
+		return false;
+	}
+
+	g_state.effect = effect;
+	g_state.variant = wanted;
+	blog(LOG_INFO, "[frameflow] runtime %s (version 0x%08X, %s)",
+	     g_state.core_dir, g_state.version,
+	     wanted == VARIANT_VSR ? "VideoSuperRes" : "SuperRes");
+	return true;
+}
+
+bool load_api()
+{
+	if (g_state.loaded)
+		return true;
+	if (g_state.failed)
+		return false;
+
+	char candidates[8][MAX_PATH];
+	const int count = collect_candidates(candidates, 8);
+	for (int i = 0; i < count; ++i) {
+		if (try_candidate(candidates[i], g_state.preferred_mode)) {
+			g_state.loaded = true;
+			g_state.loaded_mode = g_state.preferred_mode;
+			return true;
+		}
+	}
+
+	blog(LOG_INFO, "[frameflow] no usable NVIDIA runtime, using Lanczos");
+	g_state.failed = true;
+	return false;
+}
+void release_texture_wraps()
+{
+	Api &api = g_state.api;
+	if (g_state.wrap_in_valid) {
+		api.img_dealloc(&g_state.wrap_in);
+		g_state.wrap_in_valid = false;
+	}
+	if (g_state.wrap_out_valid) {
+		api.img_dealloc(&g_state.wrap_out);
+		g_state.wrap_out_valid = false;
+	}
+}
+
+void release_effect()
+{
+	Api &api = g_state.api;
+	if (g_state.effect) {
+		api.destroy_effect(g_state.effect);
+		g_state.effect = nullptr;
+	}
+	g_state.variant = VARIANT_NONE;
+}
+
+void release_pipeline()
+{
+	Api &api = g_state.api;
+	release_texture_wraps();
+	if (g_state.stream && api.stream_destroy)
+		api.stream_destroy(g_state.stream);
+	g_state.stream = nullptr;
+	if (g_state.gpu_in) {
+		api.img_destroy(g_state.gpu_in);
+		g_state.gpu_in = nullptr;
+	}
+	if (g_state.gpu_out) {
+		api.img_destroy(g_state.gpu_out);
+		g_state.gpu_out = nullptr;
+	}
+	if (g_state.convert_out) {
+		api.img_destroy(g_state.convert_out);
+		g_state.convert_out = nullptr;
+	}
+	if (g_state.in_texture) {
+		gs_texture_destroy(g_state.in_texture);
+		g_state.in_texture = nullptr;
+	}
+	if (g_state.out_texture) {
+		gs_texture_destroy(g_state.out_texture);
+		g_state.out_texture = nullptr;
+	}
+	if (g_state.draw_texture) {
+		gs_texture_destroy(g_state.draw_texture);
+		g_state.draw_texture = nullptr;
+	}
+	g_state.in_d3d = nullptr;
+	g_state.out_d3d = nullptr;
+	g_state.in_width = 0;
+	g_state.in_height = 0;
+	g_state.out_width = 0;
+	g_state.out_height = 0;
 }
 
 bool ensure_pipeline(uint32_t in_width, uint32_t in_height,
@@ -406,22 +447,15 @@ bool ensure_pipeline(uint32_t in_width, uint32_t in_height,
 		return false;
 	}
 
-	void *effect = nullptr;
-	Status st = api.create_effect("VideoSuperRes", &effect);
-	Variant variant = VARIANT_VSR;
-	if (st != 0) {
-		st = api.create_effect("SuperRes", &effect);
-		variant = VARIANT_SUPERRES;
-	}
-	if (st != 0 || !effect) {
-		blog(LOG_WARNING, "[frameflow] no supported effect (%d)", st);
+	Variant variant = g_state.variant;
+	if (!g_state.effect || variant == VARIANT_NONE) {
+		blog(LOG_WARNING, "[frameflow] no effect loaded");
 		return false;
 	}
-	g_state.effect = effect;
-	g_state.variant = variant;
+	Status st = 0;
 	blog(LOG_INFO, "[frameflow] using %s (%ux%u -> %ux%u)",
-	     variant == VARIANT_VSR ? "VideoSuperRes" : "SuperRes", in_width,
-	     in_height, out_width, out_height);
+	     variant == VARIANT_VSR ? "VideoSuperRes" : "SuperRes",
+	     in_width, in_height, out_width, out_height);
 
 	if (variant == VARIANT_SUPERRES) {
 		char models[MAX_PATH];
@@ -523,10 +557,23 @@ bool available()
 	return load_api();
 }
 
+void set_mode(int mode)
+{
+	g_state.preferred_mode = mode;
+}
+
 struct gs_texture *upscale(struct gs_texture *src, uint32_t in_width,
 			   uint32_t in_height, uint32_t out_width,
 			   uint32_t out_height)
 {
+	if (g_state.loaded && g_state.loaded_mode != g_state.preferred_mode) {
+		release_pipeline();
+		release_effect();
+		release_modules();
+		g_state.loaded = false;
+		g_state.failed = false;
+	}
+
 	if (!load_api())
 		return nullptr;
 
@@ -624,6 +671,7 @@ void shutdown()
 	if (!g_state.loaded)
 		return;
 	release_pipeline();
+	release_effect();
 	release_modules();
 	g_state = State{};
 }
