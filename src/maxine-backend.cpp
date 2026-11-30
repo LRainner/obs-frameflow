@@ -16,6 +16,7 @@ namespace {
 
 // NvCVImage is 64 bytes in the SDK ABI; we only pass pointers around.
 struct alignas(8) NvImage {
+	// NvCVImage is 64 bytes on x64 in the 0.7.6 and 1.3 SDKs.
 	unsigned char bytes[64];
 };
 
@@ -559,7 +560,11 @@ bool available()
 
 void set_mode(int mode)
 {
+	if (mode == g_state.preferred_mode)
+		return;
 	g_state.preferred_mode = mode;
+	g_state.failed = false;
+	g_state.loaded_mode = g_state.loaded ? g_state.loaded_mode : -1;
 }
 
 struct gs_texture *upscale(struct gs_texture *src, uint32_t in_width,
