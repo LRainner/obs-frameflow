@@ -551,11 +551,162 @@ bool ensure_pipeline(uint32_t in_width, uint32_t in_height,
 
 } // namespace
 
+namespace {
+
+struct RuntimeProbe {
+	bool done = false;
+	bool vsr = false;
+	bool superres = false;
+	char text[1024] = {0};
+};
+
+RuntimeProbe g_probe;
+
+void probe_add(const char *dir, RuntimeProbe &out)
+{
+	char dll[MAX_PATH];
+	join_path(dll, sizeof(dll), dir, "NVVideoEffects.dll");
+	if (!file_exists(dll))
+		return;
+
+	HMODULE img = nullptr;
+	HMODULE ngx = nullptr;
+	HMODULE vfx = nullptr;
+	char path[MAX_PATH];
+	wchar_t *wide = nullptr;
+
+	join_path(path, sizeof(path), dir, "nvngxruntime.dll");
+	if (file_exists(path)) {
+		wide = utf8_to_wide(path);
+		if (wide) {
+			ngx = LoadLibraryExW(wide, nullptr,
+					     LOAD_WITH_ALTERED_SEARCH_PATH);
+			bfree(wide);
+		}
+	}
+	join_path(path, sizeof(path), dir, "NVCVImage.dll");
+	if (file_exists(path)) {
+		wide = utf8_to_wide(path);
+		if (wide) {
+			img = LoadLibraryExW(wide, nullptr,
+					     LOAD_WITH_ALTERED_SEARCH_PATH);
+			bfree(wide);
+		}
+	}
+	wide = utf8_to_wide(dll);
+	if (wide) {
+		vfx = LoadLibraryExW(wide, nullptr,
+				     LOAD_WITH_ALTERED_SEARCH_PATH);
+		bfree(wide);
+	}
+
+	unsigned version = 0;
+	if (vfx) {
+		auto get = reinterpret_cast<Status(__cdecl *)(unsigned *)>(
+			GetProcAddress(vfx, "NvVFX_GetVersion"));
+		if (get)
+			get(&version);
+	}
+
+	if (version >= 0x01000000) {
+		if (!out.vsr) {
+			out.vsr = true;
+			snprintf(out.text + strlen(out.text),
+				 sizeof(out.text) - strlen(out.text),
+				 "VideoSuperRes 1.3: %s (0x%08X)\n", dir,
+				 version);
+		}
+	} else if (version > 0) {
+		char models[MAX_PATH];
+		join_path(models, sizeof(models), dir, "models");
+		if (file_exists(models) && !out.superres) {
+			out.superres = true;
+			snprintf(out.text + strlen(out.text),
+				 sizeof(out.text) - strlen(out.text),
+				 "SuperRes 0.7.6: %s (0x%08X)\n", dir,
+				 version);
+		}
+	}
+
+	if (vfx)
+		FreeLibrary(vfx);
+	if (img)
+		FreeLibrary(img);
+	if (ngx)
+		FreeLibrary(ngx);
+}
+
+RuntimeProbe &get_probe()
+{
+	if (g_probe.done)
+		return g_probe;
+
+	char dirs[8][MAX_PATH];
+	int count = 0;
+	char *local = obs_module_file("maxine/bin/NVVideoEffects.dll");
+	if (local) {
+		char root[MAX_PATH];
+		strncpy_s(root, sizeof(root), local, _TRUNCATE);
+		for (char *c = root; *c; ++c) {
+			if (*c == '/')
+				*c = '\\';
+		}
+		char *slash = strrchr(root, '\\');
+		if (slash)
+			*slash = 0;
+		strncpy_s(dirs[count++], MAX_PATH, root, _TRUNCATE);
+		bfree(local);
+	}
+	char env[MAX_PATH];
+	if (GetEnvironmentVariableA("NV_VIDEO_EFFECTS_PATH", env, MAX_PATH)) {
+		for (char *c = env; *c; ++c) {
+			if (*c == '/')
+				*c = '\\';
+		}
+		strncpy_s(dirs[count++], MAX_PATH, env, _TRUNCATE);
+		char bin[MAX_PATH];
+		join_path(bin, sizeof(bin), env, "bin");
+		strncpy_s(dirs[count++], MAX_PATH, bin, _TRUNCATE);
+	}
+	char program_files[MAX_PATH];
+	if (GetEnvironmentVariableA("ProgramFiles", program_files, MAX_PATH)) {
+		char path[MAX_PATH];
+		snprintf(path, sizeof(path),
+			 "%s\\NVIDIA Corporation\\NVIDIA Video Effects",
+			 program_files);
+		strncpy_s(dirs[count++], MAX_PATH, path, _TRUNCATE);
+	}
+
+	for (int i = 0; i < count; ++i)
+		probe_add(dirs[i], g_probe);
+	if (g_probe.text[0] == 0)
+		snprintf(g_probe.text, sizeof(g_probe.text),
+			 "No NVIDIA runtime found.\n");
+	g_probe.done = true;
+	return g_probe;
+}
+
+} // namespace
 namespace maxine {
 
 bool available()
 {
 	return load_api();
+}
+
+const char *status_text()
+{
+	return get_probe().text;
+}
+
+bool has_videosuperres()
+{
+	return get_probe().vsr;
+}
+
+bool has_superres()
+{
+	return get_probe().superres;
 }
 
 void set_mode(int mode)

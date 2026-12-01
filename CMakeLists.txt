@@ -42,6 +42,10 @@ target_include_directories(frameflow PRIVATE
 
 target_link_libraries(frameflow PRIVATE OBS::libobs)
 
+if(WIN32)
+  target_link_libraries(frameflow PRIVATE shell32)
+endif()
+
 set_target_properties(frameflow PROPERTIES
   PREFIX ""
   OUTPUT_NAME "frameflow"

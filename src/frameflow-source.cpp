@@ -2,6 +2,10 @@
 #include "maxine-backend.hpp"
 
 #include <graphics/graphics.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include <util/bmem.h>
 
 #include <charconv>
@@ -313,6 +317,44 @@ bool enum_source(void *param, obs_source_t *source)
 	return true;
 }
 
+#ifdef _WIN32
+static void prompt_runtime_download(const char *message_key,
+				    const wchar_t *url)
+{
+	const char *message = obs_module_text(message_key);
+	wchar_t wide[512] = {0};
+	MultiByteToWideChar(CP_UTF8, 0, message, -1, wide, 511);
+	if (MessageBoxW(nullptr, wide, L"FrameFlow",
+			MB_YESNO | MB_ICONQUESTION) == IDYES)
+		ShellExecuteW(nullptr, L"open", url, nullptr, nullptr,
+			      SW_SHOWNORMAL);
+}
+#endif
+
+static bool upscale_modified(obs_properties_t *, obs_property_t *,
+			     obs_data_t *settings)
+{
+	const char *mode = obs_data_get_string(settings, "upscale");
+#ifdef _WIN32
+	if (strcmp(mode, "vsr") == 0 && !maxine::has_videosuperres()) {
+		prompt_runtime_download(
+			"RuntimeMissingVSR",
+			L"https://catalog.ngc.nvidia.com/orgs/nvidia/teams/maxine/resources");
+		obs_data_set_string(settings, "upscale", "auto");
+		return true;
+	}
+	if (strcmp(mode, "superres") == 0 && !maxine::has_superres()) {
+		prompt_runtime_download(
+			"RuntimeMissingSuperRes",
+			L"https://www.nvidia.com/en-us/geforce/broadcasting/broadcast-sdk/resources/");
+		obs_data_set_string(settings, "upscale", "auto");
+		return true;
+	}
+#else
+	(void)mode;
+#endif
+	return false;
+}
 obs_properties_t *ff_get_properties(void *data)
 {
 	auto *s = static_cast<FrameFlowSource *>(data);
@@ -351,8 +393,13 @@ obs_properties_t *ff_get_properties(void *data)
 	obs_property_list_add_string(upscale,
 				     obs_module_text("UpscaleSuperRes"),
 				     "superres");
+
+
+	obs_properties_add_text(props, "runtime_status",
+				maxine::status_text(), OBS_TEXT_INFO);
 	obs_property_set_long_description(
 		upscale, obs_module_text("UpscaleMode.Description"));
+	obs_property_set_modified_callback(upscale, upscale_modified);
 	obs_property_t *original = obs_properties_add_bool(
 		props, "show_original", obs_module_text("ShowOriginal"));
 	obs_property_set_long_description(
