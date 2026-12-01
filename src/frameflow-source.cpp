@@ -395,8 +395,6 @@ obs_properties_t *ff_get_properties(void *data)
 				     "superres");
 
 
-	obs_properties_add_text(props, "runtime_status",
-				maxine::status_text(), OBS_TEXT_INFO);
 	obs_property_set_long_description(
 		upscale, obs_module_text("UpscaleMode.Description"));
 	obs_property_set_modified_callback(upscale, upscale_modified);
