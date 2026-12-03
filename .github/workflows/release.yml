@@ -83,4 +83,4 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           # Assets are attached; publishing also creates the tag.
-          gh release edit "${{ steps.release.outputs.tag }}" --draft=false
+          gh release edit "${{ needs.release-please.outputs.tag }}" --draft=false
