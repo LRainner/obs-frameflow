@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.0](https://github.com/LRainner/obs-frameflow/compare/v0.1.0...v0.2.0) (2026-12-03)
+
+
+### Features
+
+* add Maxine VSR and SuperRes upscale backends ([#18](https://github.com/LRainner/obs-frameflow/issues/18)) ([ed7ab6a](https://github.com/LRainner/obs-frameflow/commit/ed7ab6a06dd00d28d13818cb2593c9adda2d86e6))
+* color-space-correct rendering and a Lanczos upscale stage ([#15](https://github.com/LRainner/obs-frameflow/issues/15)) ([9afd827](https://github.com/LRainner/obs-frameflow/commit/9afd8278f70c14171d5d2e9d3796bf42fac12569))
+
 ## [0.1.0](https://github.com/LRainner/obs-frameflow/compare/v0.1.0...v0.1.0) (2026-11-27)
 
 
