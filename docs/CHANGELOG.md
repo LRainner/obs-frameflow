@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/LRainner/obs-frameflow/compare/v0.2.0...v0.2.1) (2026-12-03)
+
+
+### Bug Fixes
+
+* use the release-please job output when publishing ([99c43cb](https://github.com/LRainner/obs-frameflow/commit/99c43cb8faca41c0ae08880b0aa4a78e956af936))
+
 ## [0.2.0](https://github.com/LRainner/obs-frameflow/compare/v0.1.0...v0.2.0) (2026-12-03)
 
 
