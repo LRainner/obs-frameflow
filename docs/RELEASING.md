@@ -84,3 +84,23 @@ frameflow-<version>-win64.zip
 
 这是 OBS 33 起的单层插件结构（`<plugin>.dll` 与 `data/` 并排）。
 解压到 `C:\ProgramData\obs-studio\plugins\` 即可。
+## RTX 全量包（手动）
+
+纯逻辑包由 CI 生成。带 `nvngx_vsr.dll` 的全量包不进仓库，由维护者本地组装：
+
+```powershell
+.\tools\package-full-rtx.ps1 `
+  -Version 0.3.0 `
+  -LiteDir dist\frameflow `
+  -RtxDll <RTX Video SDK 的 nvngx_vsr.dll> `
+  -LicenseFile <NVIDIA RTX SDK 许可文本>
+```
+
+生成 `frameflow-<ver>-win64-full-rtx.zip` 和 `SHA256SUMS-full-rtx.txt` 后，
+用 `gh release upload v<ver> ...` 挂到同一个 Release。
+
+要求：
+
+- `nvngx_vsr.dll` 必须来自 **RTX Video SDK**，不能用 Maxine 包里的同名文件
+- 包内必须带 NVIDIA 许可文本
+- 许可审核未完成前不发布全量包
